@@ -34,14 +34,22 @@ message DecodedZedToken {
   message V1ZedToken {
     string revision = 1;
 
-    // datastore_unique_id_prefix is a prefix of the unique ID for the datastore that created
-    // this token. Will be empty for legacy tokens.
+    // datastore_unique_id_prefix is the ownership identifier for the datastore that created
+    // this token. For legacy tokens (format_version == 0), it is a prefix of the unique ID
+    // and will be empty for tokens created without an ownership identifier. For tokens using
+    // the current format, it contains the complete unique ID.
     string datastore_unique_id_prefix = 2;
 
     // schema_hash is the hash of the schema at the time the ZedToken was issued.
     // Will be empty for legacy tokens issued before this field was added, and for
     // tokens issued from code paths where the hash is not cheaply available.
     bytes schema_hash = 3;
+
+    // format_version is the version of the ZedToken ownership format. A value of 0
+    // indicates a legacy token whose ownership identifier is a truncated prefix.
+    // Tokens written by current SpiceDB versions use a non-zero format version and
+    // carry the complete datastore unique ID.
+    uint32 format_version = 4;
   }
   oneof version_oneof {
     V1Zookie deprecated_v1_zookie = 2;

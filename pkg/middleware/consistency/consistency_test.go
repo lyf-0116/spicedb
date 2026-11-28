@@ -108,6 +108,7 @@ func TestAddRevisionToContextAtLeastAsFresh(t *testing.T) {
 
 	ds := &proxy_test.MockDatastore{}
 	ds.On("OptimizedRevision").Return(datastore.RevisionWithSchemaHashAndValidity{Revision: optimizedWithHash.Revision, SchemaHash: optimizedWithHash.SchemaHash}, nil).Once()
+	ds.On("CheckRevision", exact).Return(nil).Times(1)
 	ds.On("RevisionFromString", exact.String()).Return(exact, nil).Once()
 	dl := datalayer.NewDataLayer(ds)
 
@@ -383,7 +384,6 @@ func TestAtLeastAsFreshWithMismatchedTokenExpectError(t *testing.T) {
 	require := require.New(t)
 
 	ds := &proxy_test.MockDatastore{}
-	ds.On("OptimizedRevision").Return(datastore.RevisionWithSchemaHashAndValidity{Revision: optimizedWithHash.Revision, SchemaHash: optimizedWithHash.SchemaHash}, nil).Once()
 	ds.On("RevisionFromString", optimized.String()).Return(optimized, nil).Once()
 	dl := datalayer.NewDataLayer(ds)
 
@@ -447,7 +447,6 @@ func TestAtLeastAsFreshWithMismatchedTokenExpectFullConsistency(t *testing.T) {
 
 	ds := &proxy_test.MockDatastore{}
 	ds.On("HeadRevision").Return(headWithHash, nil).Once()
-	ds.On("OptimizedRevision").Return(datastore.RevisionWithSchemaHashAndValidity{Revision: optimizedWithHash.Revision, SchemaHash: optimizedWithHash.SchemaHash}, nil).Once()
 	ds.On("RevisionFromString", optimized.String()).Return(optimized, nil).Once()
 	dl := datalayer.NewDataLayer(ds)
 
@@ -514,6 +513,7 @@ func TestAddRevisionToContextAtLeastAsFreshUsesTokenSchemaHashWhenTokenWins(t *t
 	// Make OptimizedRevision return `optimized` (100) so the token at `exact` (123) wins.
 	ds := &proxy_test.MockDatastore{}
 	ds.On("OptimizedRevision").Return(datastore.RevisionWithSchemaHashAndValidity{Revision: optimizedWithHash.Revision, SchemaHash: optimizedWithHash.SchemaHash}, nil).Once()
+	ds.On("CheckRevision", exact).Return(nil).Times(1)
 	ds.On("RevisionFromString", exact.String()).Return(exact, nil).Once()
 	dl := datalayer.NewDataLayer(ds)
 
@@ -568,6 +568,7 @@ func TestAddRevisionToContextAtLeastAsFreshMatchingIDs(t *testing.T) {
 
 	ds := &proxy_test.MockDatastore{}
 	ds.On("OptimizedRevision").Return(datastore.RevisionWithSchemaHashAndValidity{Revision: optimizedWithHash.Revision, SchemaHash: optimizedWithHash.SchemaHash}, nil).Once()
+	ds.On("CheckRevision", exact).Return(nil).Times(1)
 	ds.On("RevisionFromString", exact.String()).Return(exact, nil).Once()
 
 	ds.CurrentUniqueID = "foo"
@@ -590,4 +591,193 @@ func TestAddRevisionToContextAtLeastAsFreshMatchingIDs(t *testing.T) {
 
 	require.True(exact.Equal(rev))
 	ds.AssertExpectations(t)
+}
+
+func TestSnapshotPathsRejectMismatchedDatastore(t *testing.T) {
+	paths := []struct {
+		name      string
+		request   func(*v1.ZedToken, *v1.Cursor) *v1.LookupResourcesRequest
+		useCursor bool
+	}{
+		{
+			name: "at exact snapshot",
+			request: func(token *v1.ZedToken, _ *v1.Cursor) *v1.LookupResourcesRequest {
+				return &v1.LookupResourcesRequest{
+					Consistency: &v1.Consistency{
+						Requirement: &v1.Consistency_AtExactSnapshot{AtExactSnapshot: token},
+					},
+				}
+			},
+		},
+		{
+			name: "at least as fresh",
+			request: func(token *v1.ZedToken, _ *v1.Cursor) *v1.LookupResourcesRequest {
+				return &v1.LookupResourcesRequest{
+					Consistency: &v1.Consistency{
+						Requirement: &v1.Consistency_AtLeastAsFresh{AtLeastAsFresh: token},
+					},
+				}
+			},
+		},
+		{
+			name:      "cursor",
+			useCursor: true,
+			request: func(_ *v1.ZedToken, cur *v1.Cursor) *v1.LookupResourcesRequest {
+				return &v1.LookupResourcesRequest{OptionalCursor: cur}
+			},
+		},
+	}
+
+	for _, path := range paths {
+		t.Run(path.name, func(t *testing.T) {
+			require := require.New(t)
+			ds := &proxy_test.MockDatastore{CurrentUniqueID: "foo"}
+			ds.On("RevisionFromString", exact.String()).Return(exact, nil).Once()
+			dl := datalayer.NewDataLayer(ds)
+
+			token, err := zedtoken.NewFromRevision(t.Context(), exact, datalayer.NoSchemaHashInLegacyZedToken, dl)
+			require.NoError(err)
+
+			var encodedCursor *v1.Cursor
+			if path.useCursor {
+				encodedCursor, err = cursor.Encode(&impl.DecodedCursor{
+					VersionOneof: &impl.DecodedCursor_V1{
+						V1: &impl.V1Cursor{
+							Revision:          exact.String(),
+							DatastoreUniqueId: "foo",
+							SchemaHash:        []byte(datalayer.NoSchemaHashForLegacyCursor),
+						},
+					},
+				})
+				require.NoError(err)
+			}
+
+			ds.CurrentUniqueID = "bar"
+			err = AddRevisionToContext(
+				datalayer.ContextWithDataLayer(ContextWithHandle(t.Context()), dl),
+				path.request(token, encodedCursor),
+				dl,
+				"test",
+				TreatMismatchingTokensAsError,
+			)
+			grpcutil.RequireStatus(t, codes.InvalidArgument, err)
+		})
+	}
+}
+
+func TestSnapshotPathsRejectMissingDatastoreID(t *testing.T) {
+	paths := []struct {
+		name        string
+		consistency func(*v1.ZedToken) *v1.Consistency
+	}{
+		{
+			name: "at exact snapshot",
+			consistency: func(token *v1.ZedToken) *v1.Consistency {
+				return &v1.Consistency{
+					Requirement: &v1.Consistency_AtExactSnapshot{AtExactSnapshot: token},
+				}
+			},
+		},
+		{
+			name: "at least as fresh",
+			consistency: func(token *v1.ZedToken) *v1.Consistency {
+				return &v1.Consistency{
+					Requirement: &v1.Consistency_AtLeastAsFresh{AtLeastAsFresh: token},
+				}
+			},
+		},
+	}
+
+	for _, path := range paths {
+		t.Run(path.name, func(t *testing.T) {
+			require := require.New(t)
+			ds := &proxy_test.MockDatastore{CurrentUniqueID: "foo"}
+			ds.On("RevisionFromString", exact.String()).Return(exact, nil).Once()
+			dl := datalayer.NewDataLayer(ds)
+
+			token, err := zedtoken.NewFromRevisionNoDatastoreID(exact, datalayer.NoSchemaHashInLegacyZedToken)
+			require.NoError(err)
+
+			err = AddRevisionToContext(
+				datalayer.ContextWithDataLayer(ContextWithHandle(t.Context()), dl),
+				&v1.LookupResourcesRequest{Consistency: path.consistency(token)},
+				dl,
+				"test",
+				TreatMismatchingTokensAsError,
+			)
+			grpcutil.RequireStatus(t, codes.InvalidArgument, err)
+		})
+	}
+}
+
+func TestSnapshotPathsRejectOutOfWindowRevision(t *testing.T) {
+	paths := []struct {
+		name      string
+		request   func(*v1.ZedToken, *v1.Cursor) *v1.LookupResourcesRequest
+		useCursor bool
+	}{
+		{
+			name: "at exact snapshot",
+			request: func(token *v1.ZedToken, _ *v1.Cursor) *v1.LookupResourcesRequest {
+				return &v1.LookupResourcesRequest{
+					Consistency: &v1.Consistency{
+						Requirement: &v1.Consistency_AtExactSnapshot{AtExactSnapshot: token},
+					},
+				}
+			},
+		},
+		{
+			name: "at least as fresh",
+			request: func(token *v1.ZedToken, _ *v1.Cursor) *v1.LookupResourcesRequest {
+				return &v1.LookupResourcesRequest{
+					Consistency: &v1.Consistency{
+						Requirement: &v1.Consistency_AtLeastAsFresh{AtLeastAsFresh: token},
+					},
+				}
+			},
+		},
+		{
+			name:      "cursor",
+			useCursor: true,
+			request: func(_ *v1.ZedToken, cur *v1.Cursor) *v1.LookupResourcesRequest {
+				return &v1.LookupResourcesRequest{OptionalCursor: cur}
+			},
+		},
+	}
+
+	for _, path := range paths {
+		t.Run(path.name, func(t *testing.T) {
+			require := require.New(t)
+			ds := &proxy_test.MockDatastore{CurrentUniqueID: "foo"}
+			ds.On("RevisionFromString", exact.String()).Return(exact, nil).Once()
+			ds.On("CheckRevision", exact).Return(datastore.NewInvalidRevisionErr(exact, datastore.RevisionStale)).Once()
+			dl := datalayer.NewDataLayer(ds)
+
+			token, err := zedtoken.NewFromRevision(t.Context(), exact, datalayer.NoSchemaHashInLegacyZedToken, dl)
+			require.NoError(err)
+
+			var encodedCursor *v1.Cursor
+			if path.useCursor {
+				encodedCursor, err = cursor.Encode(&impl.DecodedCursor{
+					VersionOneof: &impl.DecodedCursor_V1{
+						V1: &impl.V1Cursor{
+							Revision:          exact.String(),
+							DatastoreUniqueId: "foo",
+							SchemaHash:        []byte(datalayer.NoSchemaHashForLegacyCursor),
+						},
+					},
+				})
+				require.NoError(err)
+			}
+
+			err = AddRevisionToContext(
+				datalayer.ContextWithDataLayer(ContextWithHandle(t.Context()), dl),
+				path.request(token, encodedCursor),
+				dl,
+				"test",
+				TreatMismatchingTokensAsError,
+			)
+			grpcutil.RequireStatus(t, codes.OutOfRange, err)
+		})
+	}
 }

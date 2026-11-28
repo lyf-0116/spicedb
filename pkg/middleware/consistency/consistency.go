@@ -57,8 +57,6 @@ type hasOptionalCursor interface{ GetOptionalCursor() *v1.Cursor }
 
 var revisionKey = ctxkey.New[*revisionHandle]()
 
-var errInvalidZedToken = status.Error(codes.InvalidArgument, "invalid revision requested")
-
 type revisionHandle struct {
 	revision   datastore.Revision
 	schemaHash datalayer.SchemaHash
@@ -125,12 +123,16 @@ func addRevisionToContextFromConsistency(ctx context.Context, req hasConsistency
 			ConsistencyCounter.WithLabelValues("snapshot", "cursor", serviceLabel).Inc()
 		}
 
-		requestedRev, cursorSchemaHash, _, err := cursor.DecodeToDispatchRevisionAndSchemaHash(ctx, withOptionalCursor.GetOptionalCursor(), dl)
+		requestedRev, cursorSchemaHash, status, err := cursor.DecodeToDispatchRevisionAndSchemaHash(ctx, withOptionalCursor.GetOptionalCursor(), dl)
 		if err != nil {
 			return rewriteDatastoreError(err)
 		}
 
-		err = dl.CheckRevision(ctx, requestedRev)
+		err = zedtoken.ValidateDecodedRevision(ctx, zedtoken.DecodedRevision{
+			Revision:   requestedRev,
+			SchemaHash: cursorSchemaHash,
+			Status:     status,
+		}, dl, "cursor")
 		if err != nil {
 			return rewriteDatastoreError(err)
 		}
@@ -195,18 +197,16 @@ func addRevisionToContextFromConsistency(ctx context.Context, req hasConsistency
 			ConsistencyCounter.WithLabelValues("snapshot", "request", serviceLabel).Inc()
 		}
 
-		decoded, err := zedtoken.DecodeRevision(consistency.GetAtExactSnapshot(), dl)
+		decoded, err := zedtoken.ValidateRevision(ctx, consistency.GetAtExactSnapshot(), dl, "at-exact-snapshot")
 		if err != nil {
-			return errInvalidZedToken
-		}
-
-		if decoded.Status == zedtoken.StatusMismatchedDatastoreID {
-			return errors.New("ZedToken specified references a different datastore instance but at-exact-snapshot was requested")
-		}
-
-		err = dl.CheckRevision(ctx, decoded.Revision)
-		if err != nil {
-			return rewriteDatastoreError(err)
+			switch {
+			case errors.Is(err, zedtoken.ErrTokenMismatchedDatastoreID):
+				return status.Error(codes.InvalidArgument, "ZedToken specified references a different datastore instance but at-exact-snapshot was requested")
+			case errors.Is(err, zedtoken.ErrTokenMissingDatastoreID):
+				return status.Error(codes.InvalidArgument, "ZedToken specified is missing a datastore ownership identifier but at-exact-snapshot was requested")
+			default:
+				return rewriteDatastoreError(err)
+			}
 		}
 
 		revision = decoded.Revision
@@ -281,40 +281,44 @@ func (s *recvWrapper) RecvMsg(m any) error {
 // pickBestRevision compares the provided ZedToken with the optimized revision of the datastore, and returns the most
 // recent one. The boolean return value will be true if the provided ZedToken is the most recent, false otherwise.
 func pickBestRevision(ctx context.Context, requested *v1.ZedToken, dl datalayer.DataLayer, option MismatchingTokenOption) (datastore.Revision, datalayer.SchemaHash, bool, error) {
-	// Calculate a revision as we see fit
-	databaseRev, hash, err := dl.OptimizedRevision(ctx)
-	if err != nil {
-		return datastore.NoRevision, "", false, err
-	}
-
 	if requested != nil {
-		decoded, err := zedtoken.DecodeRevision(requested, dl)
+		decoded, err := zedtoken.ValidateRevision(ctx, requested, dl, "at-least-as-fresh")
 		if err != nil {
-			return datastore.NoRevision, "", false, errInvalidZedToken
+			if errors.Is(err, zedtoken.ErrTokenMismatchedDatastoreID) {
+				switch option {
+				case TreatMismatchingTokensAsFullConsistency:
+					log.Warn().Str("zedtoken", requested.Token).Msg("ZedToken specified references a different datastore instance and SpiceDB is configured to treat this as a full consistency request")
+					headRev, headHash, err := dl.HeadRevision(ctx)
+					if err != nil {
+						return datastore.NoRevision, "", false, err
+					}
+
+					return headRev, headHash, false, nil
+
+				case TreatMismatchingTokensAsMinLatency:
+					log.Warn().Str("zedtoken", requested.Token).Msg("ZedToken specified references a different datastore instance and SpiceDB is configured to treat this as a min latency request")
+					databaseRev, hash, err := dl.OptimizedRevision(ctx)
+					if err != nil {
+						return datastore.NoRevision, "", false, err
+					}
+					return databaseRev, hash, false, nil
+
+				case TreatMismatchingTokensAsError:
+					log.Warn().Str("zedtoken", requested.Token).Msg("ZedToken specified references a different datastore instance and SpiceDB is configured to raise an error in this scenario")
+					return datastore.NoRevision, "", false, status.Error(codes.InvalidArgument, "ZedToken specified references a different datastore instance and SpiceDB is configured to raise an error in this scenario")
+
+				default:
+					return datastore.NoRevision, "", false, spiceerrors.MustBugf("unknown mismatching token option: %v", option)
+				}
+			}
+
+			return datastore.NoRevision, "", false, err
 		}
 
-		if decoded.Status == zedtoken.StatusMismatchedDatastoreID {
-			switch option {
-			case TreatMismatchingTokensAsFullConsistency:
-				log.Warn().Str("zedtoken", requested.Token).Msg("ZedToken specified references a different datastore instance and SpiceDB is configured to treat this as a full consistency request")
-				headRev, headHash, err := dl.HeadRevision(ctx)
-				if err != nil {
-					return datastore.NoRevision, "", false, err
-				}
-
-				return headRev, headHash, false, nil
-
-			case TreatMismatchingTokensAsMinLatency:
-				log.Warn().Str("zedtoken", requested.Token).Msg("ZedToken specified references a different datastore instance and SpiceDB is configured to treat this as a min latency request")
-				return databaseRev, hash, false, nil
-
-			case TreatMismatchingTokensAsError:
-				log.Warn().Str("zedtoken", requested.Token).Msg("ZedToken specified references a different datastore instance and SpiceDB is configured to raise an error in this scenario")
-				return datastore.NoRevision, "", false, errors.New("ZedToken specified references a different datastore instance and SpiceDB is configured to raise an error in this scenario")
-
-			default:
-				return datastore.NoRevision, "", false, spiceerrors.MustBugf("unknown mismatching token option: %v", option)
-			}
+		// Calculate a revision as we see fit.
+		databaseRev, hash, err := dl.OptimizedRevision(ctx)
+		if err != nil {
+			return datastore.NoRevision, "", false, err
 		}
 
 		if databaseRev.GreaterThan(decoded.Revision) {
@@ -322,6 +326,11 @@ func pickBestRevision(ctx context.Context, requested *v1.ZedToken, dl datalayer.
 		}
 
 		return decoded.Revision, decoded.SchemaHash, true, nil
+	}
+
+	databaseRev, hash, err := dl.OptimizedRevision(ctx)
+	if err != nil {
+		return datastore.NoRevision, "", false, err
 	}
 
 	return databaseRev, hash, false, nil
@@ -334,6 +343,12 @@ func rewriteDatastoreError(err error) error {
 	}
 
 	switch {
+	case errors.Is(err, zedtoken.ErrTokenMissingDatastoreID),
+		errors.Is(err, zedtoken.ErrTokenMismatchedDatastoreID),
+		errors.Is(err, zedtoken.ErrTokenInvalidStatus),
+		errors.Is(err, zedtoken.ErrInvalidZedToken):
+		return status.Errorf(codes.InvalidArgument, "invalid zedtoken: %s", err)
+
 	case errors.As(err, &datastore.InvalidRevisionError{}):
 		return status.Errorf(codes.OutOfRange, "invalid revision: %s", err)
 

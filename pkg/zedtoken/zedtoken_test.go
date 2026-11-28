@@ -1,6 +1,8 @@
 package zedtoken
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"testing"
 
@@ -13,6 +15,15 @@ import (
 	"github.com/authzed/spicedb/pkg/datalayer"
 	"github.com/authzed/spicedb/pkg/datastore"
 )
+
+type testRevisionValidator struct {
+	revisions.CommonDecoder
+	checkErr error
+}
+
+func (v testRevisionValidator) CheckRevision(context.Context, datastore.Revision) error {
+	return v.checkErr
+}
 
 var encodeRevisionTests = []datastore.Revision{
 	revisions.NewForTransactionID(1),
@@ -316,6 +327,106 @@ func TestZedTokenEncodeEmptySchemaHash(t *testing.T) {
 	})
 	require.NoError(err)
 	require.Equal(datalayer.NoSchemaHashInLegacyZedToken, decoded.SchemaHash)
+}
+
+func TestCurrentFormatUsesCompleteDatastoreID(t *testing.T) {
+	require := require.New(t)
+	revision := revisions.NewForTransactionID(42)
+
+	encoded, err := newFromRevision(revision, "abcdefgh-one", datalayer.NoSchemaHashInLegacyZedToken)
+	require.NoError(err)
+
+	decoded, err := DecodeRevision(encoded, testRevisionValidator{
+		CommonDecoder: revisions.CommonDecoder{
+			DatastoreUniqueID: "abcdefgh-two",
+			Kind:              revisions.TransactionID,
+		},
+	})
+	require.NoError(err)
+	require.Equal(StatusMismatchedDatastoreID, decoded.Status)
+	require.True(revision.Equal(decoded.Revision))
+}
+
+func TestCurrentFormatRejectsEmptyDatastoreID(t *testing.T) {
+	require := require.New(t)
+	revision := revisions.NewForTransactionID(42)
+
+	encoded, err := newFromRevision(revision, "", datalayer.NoSchemaHashInLegacyZedToken)
+	require.NoError(err)
+
+	decoded, err := DecodeRevision(encoded, testRevisionValidator{
+		CommonDecoder: revisions.CommonDecoder{
+			DatastoreUniqueID: "abcdefgh",
+			Kind:              revisions.TransactionID,
+		},
+	})
+	require.NoError(err)
+	require.Equal(StatusMissingDatastoreID, decoded.Status)
+}
+
+func TestLegacyFormatKeepsPrefixAndEmptyCompatibility(t *testing.T) {
+	require := require.New(t)
+	revision := revisions.NewForTransactionID(42)
+
+	legacy, err := newLegacyFromRevision(revision, "abcdefgh-one", datalayer.NoSchemaHashInLegacyZedToken)
+	require.NoError(err)
+
+	decoded, err := DecodeRevision(legacy, testRevisionValidator{
+		CommonDecoder: revisions.CommonDecoder{
+			DatastoreUniqueID: "abcdefgh-two",
+			Kind:              revisions.TransactionID,
+		},
+	})
+	require.NoError(err)
+	require.Equal(StatusValid, decoded.Status)
+
+	emptyLegacy, err := newLegacyFromRevision(revision, "", datalayer.NoSchemaHashInLegacyZedToken)
+	require.NoError(err)
+
+	decoded, err = DecodeRevision(emptyLegacy, testRevisionValidator{
+		CommonDecoder: revisions.CommonDecoder{
+			DatastoreUniqueID: "abcdefgh",
+			Kind:              revisions.TransactionID,
+		},
+	})
+	require.NoError(err)
+	require.Equal(StatusLegacyEmptyDatastoreID, decoded.Status)
+}
+
+func TestValidateRevisionRejectsMissingDatastoreID(t *testing.T) {
+	require := require.New(t)
+
+	encoded, err := newFromRevision(revisions.NewForTransactionID(42), "", datalayer.NoSchemaHashInLegacyZedToken)
+	require.NoError(err)
+
+	_, err = ValidateRevision(t.Context(), encoded, testRevisionValidator{
+		CommonDecoder: revisions.CommonDecoder{
+			DatastoreUniqueID: "abcdefgh",
+			Kind:              revisions.TransactionID,
+		},
+	}, "test")
+	require.ErrorIs(err, ErrTokenMissingDatastoreID)
+}
+
+func TestValidateRevisionRejectsOutOfWindowRevision(t *testing.T) {
+	require := require.New(t)
+	revision := revisions.NewForTransactionID(42)
+
+	encoded, err := newFromRevision(revision, "abcdefgh", datalayer.NoSchemaHashInLegacyZedToken)
+	require.NoError(err)
+
+	_, err = ValidateRevision(t.Context(), encoded, testRevisionValidator{
+		CommonDecoder: revisions.CommonDecoder{
+			DatastoreUniqueID: "abcdefgh",
+			Kind:              revisions.TransactionID,
+		},
+		checkErr: datastore.NewInvalidRevisionErr(revision, datastore.RevisionStale),
+	}, "test")
+	require.Error(err)
+
+	var invalidRevision datastore.InvalidRevisionError
+	require.True(errors.As(err, &invalidRevision))
+	require.Equal(datastore.RevisionStale, invalidRevision.Reason())
 }
 
 func TestZedTokenSentinelSchemaHashTreatedAsEmpty(t *testing.T) {
