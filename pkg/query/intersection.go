@@ -295,6 +295,8 @@ func excludedSubjectMap(wildcard *Path) map[string]*Path {
 // is excluded from the result. When the same subject is excluded by both sides
 // under caveats, the exclusion applies if either condition holds, so the caveats
 // are OR'd; an unconditional (nil-caveat) exclusion on either side dominates.
+// The later expiration wins, since the exclusion applies while either side's
+// exclusion is still valid.
 func unionExcludedSubjects(a, b []*Path) []*Path {
 	if len(a) == 0 && len(b) == 0 {
 		return nil
@@ -309,6 +311,8 @@ func unionExcludedSubjects(a, b []*Path) []*Path {
 			} else {
 				existing.Caveat = caveats.Or(existing.Caveat, p.Caveat)
 			}
+			existing.Expiration = laterExpiration(existing.Expiration, p.Expiration)
+			existing.Integrity = combineIntegrity(existing.Integrity, p.Integrity)
 			return
 		}
 		cp := *p

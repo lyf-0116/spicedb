@@ -11,6 +11,7 @@ import (
 	caveatsimpl "github.com/authzed/spicedb/internal/caveats"
 	"github.com/authzed/spicedb/internal/dispatch"
 	"github.com/authzed/spicedb/internal/querysignals"
+	caveattypes "github.com/authzed/spicedb/pkg/caveats/types"
 	"github.com/authzed/spicedb/pkg/datalayer"
 	"github.com/authzed/spicedb/pkg/datastore"
 	"github.com/authzed/spicedb/pkg/middleware/consistency"
@@ -474,14 +475,20 @@ func (ps *permissionServer) lookupSubjectsWithQueryPlan(req *v1.LookupSubjectsRe
 			Permissionship:    permissionship,
 			PartialCaveatInfo: partial,
 		}
+
+		excludedSubjects, excludedSubjectIDs, err := resolvedExcludedSubjects(ctx, path, caveatContext, sr, ps.config.CaveatTypeSet)
+		if err != nil {
+			return ps.rewriteError(ctx, err)
+		}
+
 		if err := resp.Send(&v1.LookupSubjectsResponse{
 			LookedUpAt:         revisionReadAt,
 			Subject:            subject,
 			SubjectObjectId:    path.Subject.ObjectID, // Deprecated
 			Permissionship:     permissionship,        // Deprecated
 			PartialCaveatInfo:  partial,               // Deprecated
-			ExcludedSubjectIds: []string{},            // Deprecated; query plan does not compute exclusions
-			ExcludedSubjects:   []*v1.ResolvedSubject{},
+			ExcludedSubjectIds: excludedSubjectIDs,    // Deprecated
+			ExcludedSubjects:   excludedSubjects,
 		}); err != nil {
 			return err
 		}
@@ -490,4 +497,73 @@ func (ps *permissionServer) lookupSubjectsWithQueryPlan(req *v1.LookupSubjectsRe
 	}
 
 	return nil
+}
+
+// resolvedExcludedSubjects converts the wildcard exclusions tracked on a query-plan
+// path into resolved subjects for the LookupSubjects response. Each exclusion's
+// caveat and expiration are evaluated against the request context: an exclusion
+// whose caveat cannot be fully decided is reported as conditional, while one whose
+// caveat evaluates false (or whose expiration has passed) no longer applies and is
+// dropped from the list.
+func resolvedExcludedSubjects(ctx context.Context, path *query.Path, caveatContext map[string]any, sr datalayer.SchemaReader, caveatTypeSet *caveattypes.TypeSet) ([]*v1.ResolvedSubject, []string, error) {
+	if len(path.ExcludedSubjects) == 0 {
+		return nil, nil, nil
+	}
+
+	excludedSubjects := make([]*v1.ResolvedSubject, 0, len(path.ExcludedSubjects))
+	excludedSubjectIDs := make([]string, 0, len(path.ExcludedSubjects))
+	for _, excluded := range path.ExcludedSubjects {
+		if excluded == nil || excluded.IsExpired() {
+			continue
+		}
+
+		resolved, err := resolvedExcludedSubject(ctx, excluded, caveatContext, sr, caveatTypeSet)
+		if err != nil {
+			return nil, nil, err
+		}
+		if resolved == nil {
+			continue
+		}
+
+		excludedSubjects = append(excludedSubjects, resolved)
+		excludedSubjectIDs = append(excludedSubjectIDs, excluded.Subject.ObjectID)
+	}
+
+	return excludedSubjects, excludedSubjectIDs, nil
+}
+
+// resolvedExcludedSubject evaluates a single wildcard exclusion against the request
+// context, returning nil if the exclusion's caveat evaluates false (the exclusion
+// does not apply).
+func resolvedExcludedSubject(ctx context.Context, excluded *query.Path, caveatContext map[string]any, sr datalayer.SchemaReader, caveatTypeSet *caveattypes.TypeSet) (*v1.ResolvedSubject, error) {
+	permissionship := v1.LookupPermissionship_LOOKUP_PERMISSIONSHIP_HAS_PERMISSION
+	var partial *v1.PartialCaveatInfo
+
+	if excluded.Caveat != nil {
+		permissionship = v1.LookupPermissionship_LOOKUP_PERMISSIONSHIP_CONDITIONAL_PERMISSION
+
+		caveatResult, err := caveatsimpl.RunSingleCaveatExpression(ctx, caveatTypeSet, excluded.Caveat, caveatContext, sr, caveatsimpl.RunCaveatExpressionNoDebugging)
+		if err != nil {
+			return nil, err
+		}
+
+		switch {
+		case caveatResult.Value():
+			permissionship = v1.LookupPermissionship_LOOKUP_PERMISSIONSHIP_HAS_PERMISSION
+		case caveatResult.IsPartial():
+			missingFields, _ := caveatResult.MissingVarNames()
+			partial = &v1.PartialCaveatInfo{
+				MissingRequiredContext: missingFields,
+			}
+		default:
+			// The exclusion does not apply under the request context.
+			return nil, nil
+		}
+	}
+
+	return &v1.ResolvedSubject{
+		SubjectObjectId:   excluded.Subject.ObjectID,
+		Permissionship:    permissionship,
+		PartialCaveatInfo: partial,
+	}, nil
 }

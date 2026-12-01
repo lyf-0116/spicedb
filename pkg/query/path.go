@@ -60,13 +60,17 @@ func (p Path) EndpointsKey() string {
 }
 
 // MergeOr combines the paths, ORing the caveats and expiration and metadata together.
+// ExcludedSubjects are merged by union semantics: a subject stays excluded only
+// when neither branch grants it, so an exclusion survives conditioned on the
+// negation of the other branch's caveat, and is voided entirely when the other
+// branch grants the subject unconditionally.
 // Mutates p in place and returns p. The other path is not modified.
 // If p is nil, returns other directly.
 func (p *Path) MergeOr(other *Path) (*Path, error) {
 	if p == nil {
 		return other, nil
 	}
-	return p.mergeFrom(other, func(pCaveat, otherCaveat *core.CaveatExpression) *core.CaveatExpression {
+	return p.mergeFrom(other, mergeExcludedSubjectsOr, func(pCaveat, otherCaveat *core.CaveatExpression) *core.CaveatExpression {
 		if pCaveat != nil && otherCaveat != nil {
 			return caveats.Or(pCaveat, otherCaveat)
 		}
@@ -77,13 +81,14 @@ func (p *Path) MergeOr(other *Path) (*Path, error) {
 }
 
 // MergeAnd combines the paths, ANDing the caveats and expiration and metadata together.
+// ExcludedSubjects are unioned: a subject excluded by either branch stays excluded.
 // Mutates p in place and returns p. The other path is not modified.
 // If p is nil, returns other directly.
 func (p *Path) MergeAnd(other *Path) (*Path, error) {
 	if p == nil {
 		return other, nil
 	}
-	return p.mergeFrom(other, func(pCaveat, otherCaveat *core.CaveatExpression) *core.CaveatExpression {
+	return p.mergeFrom(other, mergeExcludedSubjectsAnd, func(pCaveat, otherCaveat *core.CaveatExpression) *core.CaveatExpression {
 		if pCaveat != nil {
 			if otherCaveat != nil {
 				return caveats.And(pCaveat, otherCaveat)
@@ -96,9 +101,10 @@ func (p *Path) MergeAnd(other *Path) (*Path, error) {
 }
 
 // MergeAndNot combines the paths, subtracting the caveats and expiration and metadata together.
+// ExcludedSubjects of p are kept as-is: subtracting a path cannot remove exclusions.
 // Mutates p in place and returns p. The other path is not modified.
 func (p *Path) MergeAndNot(other *Path) (*Path, error) {
-	return p.mergeFrom(other, func(pCaveat, otherCaveat *core.CaveatExpression) *core.CaveatExpression {
+	return p.mergeFrom(other, keepExcludedSubjects, func(pCaveat, otherCaveat *core.CaveatExpression) *core.CaveatExpression {
 		if otherCaveat != nil {
 			// If pCaveat is nil, this turns it into a negation (Invert() in caveats package)
 			// Otherwise it's a subtraction.
@@ -111,6 +117,7 @@ func (p *Path) MergeAndNot(other *Path) (*Path, error) {
 
 func (p *Path) mergeFrom(
 	other *Path,
+	exclusionMerger func(pExclusions, otherExclusions []*Path, pCaveat, otherCaveat *core.CaveatExpression) []*Path,
 	caveatMerger func(pCaveat, otherCaveat *core.CaveatExpression) *core.CaveatExpression,
 ) (*Path, error) {
 	// Check if they have the same Resource and Subject types and IDs
@@ -129,7 +136,11 @@ func (p *Path) mergeFrom(
 		p.Relation = ""
 	}
 
-	// Combine caveats using the provided merger function
+	// Combine caveats using the provided merger function. The original caveats
+	// are captured first: the exclusion merger needs each branch's own grant
+	// condition to decide which exclusions survive.
+	pCaveat := p.Caveat
+	otherCaveat := other.Caveat
 	p.Caveat = caveatMerger(p.Caveat, other.Caveat)
 
 	// Combine expiration (take the earlier time)
@@ -137,6 +148,9 @@ func (p *Path) mergeFrom(
 
 	// Combine integrity (append all values)
 	p.Integrity = combineIntegrity(p.Integrity, other.Integrity)
+
+	// Combine the tracked wildcard exclusions according to the merge semantics
+	p.ExcludedSubjects = exclusionMerger(p.ExcludedSubjects, other.ExcludedSubjects, pCaveat, otherCaveat)
 
 	// Merge the metadata by combining both maps
 	// WARNING: This is a simple overwrite strategy and may not be appropriate for all use cases.
@@ -149,6 +163,139 @@ func (p *Path) mergeFrom(
 	}
 
 	return p, nil
+}
+
+// mergeExcludedSubjectsOr merges the exclusion lists of two wildcard paths being
+// OR-combined. A subject is excluded from the union only when *neither* branch
+// grants it, so the lists cannot simply be piled together: a branch that does not
+// exclude the subject still grants it under that branch's own caveat, and the
+// surviving exclusion must be conditioned on the negation of that grant. When a
+// branch grants the subject unconditionally, the exclusion is voided entirely.
+// When both branches exclude the subject, this reduces to ANDing the two exclusion
+// caveats. pCaveat and otherCaveat are the branches' wildcard caveats before the
+// merge (nil means the branch grants unconditionally).
+func mergeExcludedSubjectsOr(pExclusions, otherExclusions []*Path, pCaveat, otherCaveat *core.CaveatExpression) []*Path {
+	if len(pExclusions) == 0 && len(otherExclusions) == 0 {
+		return nil
+	}
+
+	pBySubject := make(map[string]*Path, len(pExclusions))
+	orderedKeys := make([]string, 0, len(pExclusions)+len(otherExclusions))
+	for _, excluded := range pExclusions {
+		key := ObjectAndRelationKey(excluded.Subject)
+		pBySubject[key] = excluded
+		orderedKeys = append(orderedKeys, key)
+	}
+
+	otherBySubject := make(map[string]*Path, len(otherExclusions))
+	for _, excluded := range otherExclusions {
+		key := ObjectAndRelationKey(excluded.Subject)
+		otherBySubject[key] = excluded
+		if _, found := pBySubject[key]; !found {
+			orderedKeys = append(orderedKeys, key)
+		}
+	}
+
+	var result []*Path
+	for _, key := range orderedKeys {
+		pExcluded, inP := pBySubject[key]
+		otherExcluded, inOther := otherBySubject[key]
+
+		// The subject is excluded from the union only when neither branch grants it.
+		exclusion := notCondition(orConditions(
+			grantCondition(pCaveat, pExcluded, inP),
+			grantCondition(otherCaveat, otherExcluded, inOther),
+		))
+		if exclusion.never {
+			continue
+		}
+
+		entry := pExcluded
+		if entry == nil {
+			entry = otherExcluded
+		}
+		merged := *entry
+		merged.Caveat = exclusion.expr
+		if inP && inOther {
+			// Both exclusions must hold, so both must still be valid.
+			merged.Expiration = combineExpiration(pExcluded.Expiration, otherExcluded.Expiration)
+			merged.Integrity = combineIntegrity(pExcluded.Integrity, otherExcluded.Integrity)
+		}
+		result = append(result, &merged)
+	}
+	return result
+}
+
+// mergeExcludedSubjectsAnd merges the exclusion lists of two wildcard paths being
+// AND-combined: a subject excluded by either branch stays excluded.
+func mergeExcludedSubjectsAnd(pExclusions, otherExclusions []*Path, _, _ *core.CaveatExpression) []*Path {
+	return unionExcludedSubjects(pExclusions, otherExclusions)
+}
+
+// keepExcludedSubjects returns p's exclusions unchanged, for merges (subtraction)
+// where the other path's exclusions do not affect the result.
+func keepExcludedSubjects(pExclusions, _ []*Path, _, _ *core.CaveatExpression) []*Path {
+	return pExclusions
+}
+
+// boolCondition is a boolean condition used while merging wildcard exclusions:
+// either unconditionally false (never), or a caveat expression in which a nil
+// expression means unconditionally true.
+type boolCondition struct {
+	expr  *core.CaveatExpression
+	never bool
+}
+
+var falseCondition = boolCondition{never: true}
+
+// grantCondition returns the condition under which a wildcard branch grants a
+// subject: the branch's own caveat must hold and the branch must not exclude the
+// subject. excluded indicates whether the branch's exclusion list contains the
+// subject at all; a nil exclusion caveat means the exclusion is unconditional.
+func grantCondition(wildcardCaveat *core.CaveatExpression, exclusion *Path, excluded bool) boolCondition {
+	if !excluded {
+		return boolCondition{expr: wildcardCaveat}
+	}
+	if exclusion.Caveat == nil {
+		return falseCondition
+	}
+	return andConditions(
+		boolCondition{expr: wildcardCaveat},
+		notCondition(boolCondition{expr: exclusion.Caveat}),
+	)
+}
+
+func notCondition(condition boolCondition) boolCondition {
+	switch {
+	case condition.never:
+		return boolCondition{}
+	case condition.expr == nil:
+		return falseCondition
+	default:
+		return boolCondition{expr: caveats.Invert(condition.expr)}
+	}
+}
+
+func andConditions(first, second boolCondition) boolCondition {
+	if first.never || second.never {
+		return falseCondition
+	}
+	// caveats.And treats nil as the identity, which matches nil == true here.
+	return boolCondition{expr: caveats.And(first.expr, second.expr)}
+}
+
+func orConditions(first, second boolCondition) boolCondition {
+	if first.never {
+		return second
+	}
+	if second.never {
+		return first
+	}
+	if first.expr == nil || second.expr == nil {
+		// true OR anything is true.
+		return boolCondition{}
+	}
+	return boolCondition{expr: caveats.Or(first.expr, second.expr)}
 }
 
 // combineExpiration returns the earlier (shorter) expiration time between two times.
@@ -165,6 +312,19 @@ func combineExpiration(t1, t2 *time.Time) *time.Time {
 		return t2
 	}
 	return t1
+}
+
+// laterExpiration returns the later (longer) expiration time between two times.
+// If either time is nil (no expiration), it returns nil, since the combined
+// condition remains valid as long as either constituent is valid.
+func laterExpiration(t1, t2 *time.Time) *time.Time {
+	if t1 == nil || t2 == nil {
+		return nil
+	}
+	if t1.After(*t2) {
+		return t1
+	}
+	return t2
 }
 
 // combineIntegrity appends all integrity values from both slices into a new slice.
